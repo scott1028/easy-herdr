@@ -6,7 +6,7 @@
 
 use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,7 @@ pub(crate) fn run_passthrough(
     program_name: Option<String>,
     title: Option<super::startup::PassthroughTitle>,
     on_started: Option<super::startup::PassthroughStartedCallback>,
+    stop: Option<Arc<AtomicBool>>,
 ) -> io::Result<i32> {
     init_logging();
     let Some(cwd_text) = cwd.to_str().map(str::to_owned) else {
@@ -123,6 +124,7 @@ pub(crate) fn run_passthrough(
         TitleRewriter::new(
             &format!("{} · {}", title.label, started.pane_id),
             started.server_pid,
+            title.cluster,
             started.agent_name.clone(),
         )
     });
@@ -153,7 +155,7 @@ pub(crate) fn run_passthrough(
     install_termination_handler();
     spawn_stdin_forwarder(writer.clone());
     spawn_resize_forwarder(writer, (cols, rows, cell_width_px, cell_height_px));
-    let code = relay_output(stream, title, &started.pane_id, started.agent_name);
+    let code = relay_output(stream, title, &started.pane_id, started.agent_name, stop);
     restore_terminal();
     Ok(code)
 }
@@ -182,12 +184,14 @@ fn wait_for_start(stream: &mut LocalStream) -> io::Result<Result<PassthroughStar
     }
 }
 
-/// Writes passthrough output to stdout until the program exits or the server goes away.
+/// Writes passthrough output to stdout until the program exits, the server goes away
+/// or `stop` is set. Stopping returns 0 without waiting; disconnecting closes the pane.
 fn relay_output(
     mut stream: LocalStream,
     mut title: Option<TitleRewriter>,
     pane_id: &str,
     role: Option<String>,
+    stop: Option<Arc<AtomicBool>>,
 ) -> i32 {
     let (sender, receiver) = mpsc::sync_channel(64);
     // This token follows the receiver's lifetime, including early returns.
@@ -224,9 +228,12 @@ fn relay_output(
     let mut last_output = Instant::now();
     let mut dirty = false;
     let mut completion = passthrough_status::CompletionTracker::default();
+    let mut alt_screen = crate::terminal_modes::AltScreenTracker::default();
+    let mut is_stopped = false;
     let code = loop {
         match receiver.recv_timeout(quiet) {
             Ok(RelayInput::Output(bytes)) => {
+                alt_screen.track(&bytes);
                 let bytes = if let Some(title) = &mut title {
                     rewritten.clear();
                     title.rewrite(&bytes, &mut rewritten);
@@ -289,6 +296,13 @@ fn relay_output(
                 dirty = false;
             }
         }
+        if stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::SeqCst))
+        {
+            is_stopped = true;
+            break 0;
+        }
     };
     if let Some(title) = &mut title {
         rewritten.clear();
@@ -300,6 +314,13 @@ fn relay_output(
         {
             return 1;
         }
+    }
+    // A stopped agent never sends its own cleanup.
+    if is_stopped
+        && crate::terminal_modes::reset_passthrough_modes(&mut stdout, alt_screen.get_is_active())
+            .is_err()
+    {
+        return 1;
     }
     code
 }

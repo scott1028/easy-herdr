@@ -72,12 +72,14 @@ pub(super) fn launch(
             label.clone(),
             Some(crate::client::PassthroughTitle {
                 label: super::switch_session_label(&session),
+                cluster: None,
             }),
             Some(Box::new(move |started| {
                 if let Err(err) = write_ready_file(&ready_file, &started.pane_id) {
                     tracing::warn!(path = %ready_file.display(), %err, "cannot write window shell ready file");
                 }
             })),
+            None,
         )
     })
 }

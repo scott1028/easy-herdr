@@ -42,6 +42,7 @@ fn shortcut_names_and_markers_accept_only_supported_commands() {
         SwitchCommand::Launch {
             argv: vec!["codex".into(), "--model".into(), "x".into()],
             agent_name: Some("rev".into()),
+            member: None,
         }
     );
 }
@@ -187,6 +188,7 @@ fn parse_switch_args_reads_cli_name_and_trailing_args() {
         Ok(SwitchCommand::Launch {
             argv: strings(&["codex"]),
             agent_name: None,
+            member: None,
         })
     );
     assert_eq!(
@@ -194,6 +196,7 @@ fn parse_switch_args_reads_cli_name_and_trailing_args() {
         Ok(SwitchCommand::Launch {
             argv: strings(&["opencode", "--model", "x"]),
             agent_name: Some("reviewer".to_owned()),
+            member: None,
         })
     );
     assert_eq!(
@@ -212,6 +215,322 @@ fn parse_switch_args_rejects_ambiguous_input() {
     assert!(parse_switch_args(&strings(&["codex", "rev", "extra"])).is_err());
     assert!(parse_switch_args(&strings(&["--model", "codex"])).is_err());
     assert!(parse_switch_args(&strings(&["--", "codex"])).is_err());
+}
+
+#[test]
+fn parse_switch_args_reads_a_leading_cluster_group() {
+    assert_eq!(
+        parse_switch_args(&strings(&["--cluster-group", "12345", "codex"])),
+        Ok(SwitchCommand::Launch {
+            argv: strings(&["codex"]),
+            agent_name: None,
+            member: Some(ClusterMember {
+                group: 12345,
+                ready_file: None,
+            }),
+        })
+    );
+    assert_eq!(
+        parse_switch_args(&strings(&[
+            "--cluster-group",
+            "7",
+            "opencode",
+            "reviewer",
+            "--",
+            "--model",
+            "x",
+        ])),
+        Ok(SwitchCommand::Launch {
+            argv: strings(&["opencode", "--model", "x"]),
+            agent_name: Some("reviewer".to_owned()),
+            member: Some(ClusterMember {
+                group: 7,
+                ready_file: None,
+            }),
+        })
+    );
+}
+
+#[test]
+fn parse_switch_args_rejects_invalid_cluster_groups() {
+    for (args, error) in [
+        (
+            vec!["--cluster-group"],
+            "missing <PID> after --cluster-group",
+        ),
+        (
+            vec!["--cluster-group", "0", "codex"],
+            "invalid --cluster-group: 0",
+        ),
+        (
+            vec!["--cluster-group", "abc", "codex"],
+            "invalid --cluster-group: abc",
+        ),
+        (
+            vec!["--cluster-group", "+5", "codex"],
+            "invalid --cluster-group: +5",
+        ),
+        (
+            vec!["--cluster-group", "-5", "codex"],
+            "invalid --cluster-group: -5",
+        ),
+        (
+            vec!["--cluster-group", "4294967296", "codex"],
+            "invalid --cluster-group: 4294967296",
+        ),
+        (
+            vec!["--cluster-group", "1", "--cluster-group", "2", "codex"],
+            "--cluster-group given twice",
+        ),
+        (vec!["--cluster-group", "1"], "missing <AGENT_CLI>"),
+        (
+            vec!["codex", "--cluster-group", "1"],
+            "pass agent arguments after `--`",
+        ),
+    ] {
+        assert_eq!(
+            parse_switch_args(&strings(&args)),
+            Err(error.to_owned()),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_switch_args_reads_a_ready_file_only_with_a_cluster_group() {
+    for args in [
+        [
+            "--cluster-group",
+            "7",
+            "--cluster-ready",
+            "/d/1.ready",
+            "codex",
+        ],
+        [
+            "--cluster-ready",
+            "/d/1.ready",
+            "--cluster-group",
+            "7",
+            "codex",
+        ],
+    ] {
+        assert_eq!(
+            parse_switch_args(&strings(&args)),
+            Ok(SwitchCommand::Launch {
+                argv: strings(&["codex"]),
+                agent_name: None,
+                member: Some(ClusterMember {
+                    group: 7,
+                    ready_file: Some(PathBuf::from("/d/1.ready")),
+                }),
+            }),
+            "{args:?}"
+        );
+    }
+    for (args, error) in [
+        (
+            vec!["--cluster-ready", "/d/1.ready", "codex"],
+            "--cluster-ready requires --cluster-group",
+        ),
+        (
+            vec!["--cluster-group", "7", "--cluster-ready"],
+            "missing <PATH> after --cluster-ready",
+        ),
+        (
+            vec![
+                "--cluster-group",
+                "7",
+                "--cluster-ready",
+                "a",
+                "--cluster-ready",
+                "b",
+                "codex",
+            ],
+            "--cluster-ready given twice",
+        ),
+        (
+            vec!["--cluster-group", "7", "codex", "--cluster-ready", "a"],
+            "pass agent arguments after `--`",
+        ),
+    ] {
+        assert_eq!(
+            parse_switch_args(&strings(&args)),
+            Err(error.to_owned()),
+            "{args:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parse_switch_args_adds_yolo_flags_only_with_cluster_yolo() {
+    let claude = |question_timeout: &str| {
+        vec![
+            "--permission-mode".to_owned(),
+            "bypassPermissions".to_owned(),
+            "--settings".to_owned(),
+            format!(
+                r#"{{"askUserQuestionTimeout":"{question_timeout}","skipDangerousModePermissionPrompt":true}}"#
+            ),
+        ]
+    };
+    let codex = strings(&["--ask-for-approval", "never"]);
+    let with = |program: &str, flags: &[String], extra: &[&str]| {
+        [&strings(&[program])[..], flags, &strings(extra)].concat()
+    };
+    for (args, argv, agent_name) in [
+        (
+            vec!["--cluster-group", "7", "claude-personal"],
+            strings(&["claude-personal"]),
+            None,
+        ),
+        (
+            vec![
+                "--cluster-group",
+                "7",
+                "--cluster-yolo",
+                "0",
+                "claude-personal",
+            ],
+            with("claude-personal", &claude("60s"), &[]),
+            None,
+        ),
+        (
+            vec!["--cluster-yolo", "1m", "--cluster-group", "7", "claude"],
+            with("claude", &claude("60s"), &[]),
+            None,
+        ),
+        (
+            vec!["--cluster-group", "7", "--cluster-yolo", "5m", "claude"],
+            with("claude", &claude("5m"), &[]),
+            None,
+        ),
+        (
+            vec!["--cluster-group", "7", "--cluster-yolo", "2h", "claude_x"],
+            with("claude_x", &claude("10m"), &[]),
+            None,
+        ),
+        (
+            vec!["--cluster-group", "7", "codex-personal"],
+            strings(&["codex-personal"]),
+            None,
+        ),
+        (
+            vec![
+                "--cluster-group",
+                "7",
+                "--cluster-ready",
+                "/d/0.ready",
+                "--cluster-yolo",
+                "5m",
+                "codex-personal",
+            ],
+            with("codex-personal", &codex, &[]),
+            None,
+        ),
+        (
+            vec![
+                "--cluster-group",
+                "7",
+                "--cluster-yolo",
+                "1m",
+                "codex",
+                "reviewer",
+                "--",
+                "--model",
+                "x",
+            ],
+            with("codex", &codex, &["--model", "x"]),
+            Some("reviewer".to_owned()),
+        ),
+        (
+            vec!["--cluster-group", "7", "--cluster-yolo", "1m", "opencode"],
+            strings(&["opencode"]),
+            None,
+        ),
+        (
+            vec!["--cluster-group", "7", "--cluster-yolo", "1m", "claudette"],
+            strings(&["claudette"]),
+            None,
+        ),
+    ] {
+        let Ok(SwitchCommand::Launch {
+            argv: parsed_argv,
+            agent_name: parsed_agent_name,
+            member: Some(member),
+        }) = parse_switch_args(&strings(&args))
+        else {
+            panic!("{args:?} must launch a cluster member");
+        };
+        assert_eq!(parsed_argv, argv, "{args:?}");
+        assert_eq!(parsed_agent_name, agent_name, "{args:?}");
+        assert_eq!(member.group, 7, "{args:?}");
+    }
+    // The duration is read where the flags are added, so only Unix rejects it.
+    for text in ["5", "0s", "-1", "1.5m"] {
+        assert_eq!(
+            parse_switch_args(&strings(&[
+                "--cluster-group",
+                "7",
+                "--cluster-yolo",
+                text,
+                "claude"
+            ])),
+            Err(format!("invalid --cluster-yolo: {text}")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn parse_switch_args_rejects_invalid_cluster_yolo() {
+    for (args, error) in [
+        (
+            vec!["--cluster-yolo", "1m", "claude"],
+            "--cluster-yolo requires --cluster-group",
+        ),
+        (
+            vec![
+                "--cluster-yolo",
+                "1m",
+                "--cluster-ready",
+                "/d/0.ready",
+                "claude",
+            ],
+            "--cluster-ready requires --cluster-group",
+        ),
+        (
+            vec![
+                "--cluster-group",
+                "7",
+                "--cluster-yolo",
+                "1m",
+                "--cluster-yolo",
+                "5m",
+                "claude",
+            ],
+            "--cluster-yolo given twice",
+        ),
+        (
+            vec!["--cluster-group", "7", "--cluster-yolo"],
+            "missing <DURATION> after --cluster-yolo",
+        ),
+        // The old form without a value takes the agent as its duration.
+        (
+            vec!["--cluster-group", "7", "--cluster-yolo", "claude"],
+            "missing <AGENT_CLI>",
+        ),
+        (
+            vec!["--cluster-group", "7", "claude", "--cluster-yolo", "1m"],
+            "pass agent arguments after `--`",
+        ),
+    ] {
+        assert_eq!(
+            parse_switch_args(&strings(&args)),
+            Err(error.to_owned()),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]
