@@ -49,7 +49,7 @@ pub(crate) const AGENT_HELP_FOOTER: &str = concat!(
     "  Control Herdr panes, agents, or workspaces:\n",
     "    SKIP if a Herdr skill is already in your context. Otherwise run: herdr --skill\n",
     "  Help a human understand or set up Herdr, or debug a problem with it:\n",
-    "    read the source and docs: https://github.com/herdrdev/herdr",
+    "    read the source and docs: https://github.com/scott1028/easy-herdr",
 );
 
 pub(crate) fn parse_token_assignment(raw: &str) -> Result<(String, Option<String>), String> {
@@ -100,6 +100,9 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         return Ok(CommandOutcome::NotCli);
     };
 
+    if command == "channel" {
+        return Ok(CommandOutcome::Handled(run_channel_command(&args[2..])?));
+    }
     if spec::print_requested_help(args)? {
         return Ok(CommandOutcome::Handled(0));
     }
@@ -122,7 +125,6 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "status" => status::run_status_command(&args[2..])?,
         "completion" | "completions" => completion::run_completion_command(&args[2..])?,
         "config" => run_config_command(&args[2..])?,
-        "channel" => run_channel_command(&args[2..])?,
         "machine" => machine::run_machine_command(&args[2..])?,
         "workspace" => workspace::run_workspace_command(&args[2..])?,
         "worktree" => worktree::run_worktree_command(&args[2..])?,
@@ -155,6 +157,10 @@ fn api_group(name: &str) -> Option<clap::Command> {
 }
 
 fn run_channel_command(args: &[String]) -> std::io::Result<i32> {
+    if env!("CARGO_BIN_NAME") == "easy-herdr" && !matches!(args, [command] if command == "show") {
+        eprintln!("{}", crate::SELF_UPDATE_NOTICE);
+        return Ok(1);
+    }
     match args.first().map(|arg| arg.as_str()) {
         Some("set") => channel_set(&args[1..]),
         Some("show") if args.len() == 1 => {
