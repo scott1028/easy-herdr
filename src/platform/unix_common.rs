@@ -1,5 +1,38 @@
 use std::path::{Path, PathBuf};
 
+pub(super) fn run_tab_command(argv: &[String], cwd: &Path) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
+            Ok(None) if Instant::now() >= deadline => {
+                // Some terminals keep their launcher alive as the new instance.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return true;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 pub(crate) struct ChildPipe(std::fs::File);
 
 impl ChildPipe {
@@ -570,6 +603,21 @@ pub(crate) fn hostname() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Starts `command` in a new session, so it outlives the terminal that launched it.
+pub(crate) fn start_in_new_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: setsid is async-signal-safe and touches only the child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub(crate) fn local_datetime() -> Option<time::PrimitiveDateTime> {
     let mut timestamp: libc::time_t = 0;
     if unsafe { libc::time(&mut timestamp) } == -1 {
@@ -653,6 +701,16 @@ pub(crate) fn set_default_plugin_pane_pwd(env: &mut Vec<(String, String)>, cwd: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_command_reports_launch_outcomes_without_owning_stdio() {
+        let cwd = std::env::temp_dir();
+        // macOS has no /bin/true or /bin/false, so resolve them from PATH.
+        assert!(run_tab_command(&["true".into()], &cwd));
+        assert!(!run_tab_command(&["false".into()], &cwd));
+        assert!(!run_tab_command(&["/missing-terminal-cli".into()], &cwd));
+        assert!(run_tab_command(&["/bin/sleep".into(), "4".into()], &cwd));
+    }
 
     #[test]
     fn server_hangup_evidence_expires() {

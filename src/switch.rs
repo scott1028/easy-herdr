@@ -3,13 +3,18 @@
 //! Each launch directory gets its own ephemeral Herdr session, so agents only
 //! discover and message agents started in the same directory.
 
-use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
 
 #[cfg(unix)]
 mod agent_home;
 pub(crate) mod cli_window;
+#[cfg(unix)]
+mod cluster;
 #[cfg(unix)]
 mod shim;
 #[cfg(unix)]
@@ -56,7 +61,35 @@ enum SwitchCommand {
     Launch {
         argv: Vec<String>,
         agent_name: Option<String>,
+        member: Option<ClusterMember>,
     },
+}
+
+/// A switch launch that a cluster leader opened in a tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClusterMember {
+    /// The leader's pid, shown in the window title.
+    group: u32,
+    /// Set with `--exit-when-done`: gets the pane id, and the member follows the leader.
+    ready_file: Option<PathBuf>,
+}
+
+/// How a launch takes part in a cluster; cloned for each launch attempt.
+#[derive(Clone)]
+enum ClusterLaunch {
+    #[cfg(unix)]
+    Leader(cluster::LeaderConfig),
+    Member(ClusterMember),
+}
+
+impl ClusterLaunch {
+    fn group(&self) -> u32 {
+        match self {
+            #[cfg(unix)]
+            Self::Leader(leader) => leader.group,
+            Self::Member(member) => member.group,
+        }
+    }
 }
 
 /// Runs `herdr switch` when this process was started for it; returns the exit code.
@@ -80,9 +113,12 @@ pub(crate) fn maybe_run(raw_args: &[String]) -> Option<i32> {
             }
             Err(err) => report_error(&err),
         },
-        Ok(SwitchCommand::Launch { argv, agent_name }) => {
-            launch(argv, agent_name).unwrap_or_else(|err| report_error(&err))
-        }
+        Ok(SwitchCommand::Launch {
+            argv,
+            agent_name,
+            member,
+        }) => launch(argv, agent_name, member.map(ClusterLaunch::Member))
+            .unwrap_or_else(|err| report_error(&err)),
         Ok(SwitchCommand::WindowShell {
             session,
             ready_file,
@@ -114,6 +150,12 @@ fn report_error(err: &str) -> i32 {
     1
 }
 
+/// Runs `easy-herdr cluster` before Herdr parses options or agent shortcuts.
+#[cfg(unix)]
+pub(crate) fn maybe_run_cluster(raw_args: &[String]) -> Option<i32> {
+    (raw_args.get(1).is_some_and(|arg| arg == "cluster")).then(|| cluster::run(&raw_args[2..]))
+}
+
 /// Runs `easy-herdr <agent-cli> [agent-args...]`; every argument goes to the agent.
 #[cfg(unix)]
 pub(crate) fn maybe_run_shortcut(raw_args: &[String]) -> Option<i32> {
@@ -126,7 +168,7 @@ pub(crate) fn maybe_run_shortcut(raw_args: &[String]) -> Option<i32> {
         return None;
     }
     let argv = get_shortcut_argv(&raw_args[1..]);
-    Some(launch(argv, None).unwrap_or_else(|err| report_error(&err)))
+    Some(launch(argv, None, None).unwrap_or_else(|err| report_error(&err)))
 }
 
 /// The agent argv, minus one `--` right after the agent CLI.
@@ -193,7 +235,11 @@ fn resolve_session() -> Result<(PathBuf, String), String> {
     Ok((cwd, session))
 }
 
-fn launch(mut argv: Vec<String>, agent_name: Option<String>) -> Result<i32, String> {
+fn launch(
+    mut argv: Vec<String>,
+    agent_name: Option<String>,
+    cluster: Option<ClusterLaunch>,
+) -> Result<i32, String> {
     if !crate::platform::capabilities().direct_terminal_attach {
         return Err("not supported on this platform".into());
     }
@@ -203,7 +249,15 @@ fn launch(mut argv: Vec<String>, agent_name: Option<String>) -> Result<i32, Stri
     let program_name = shim_launch(&mut argv, &mut env)?;
     crate::session::select_session_for_process(&session)?;
 
-    launch_with_retries(ensure_server, || {
+    // Set by the cluster supervisor or leader watch to end this client.
+    let stop = Arc::new(AtomicBool::new(false));
+    let code = launch_with_retries(ensure_server, || {
+        #[cfg(unix)]
+        let on_started = cluster
+            .as_ref()
+            .and_then(|cluster| cluster::get_started_callback(cluster, &stop));
+        #[cfg(not(unix))]
+        let on_started = None;
         crate::client::run_passthrough(
             argv.clone(),
             cwd.clone(),
@@ -212,10 +266,18 @@ fn launch(mut argv: Vec<String>, agent_name: Option<String>) -> Result<i32, Stri
             program_name.clone(),
             Some(crate::client::PassthroughTitle {
                 label: switch_session_label(&session),
+                cluster: cluster.as_ref().map(ClusterLaunch::group),
             }),
-            None,
+            on_started,
+            Some(stop.clone()),
         )
-    })
+    })?;
+    if let Some(ClusterLaunch::Member(member)) = &cluster {
+        if stop.load(Ordering::SeqCst) {
+            eprintln!("herdr-switch: cluster {} ended", member.group);
+        }
+    }
+    Ok(code)
 }
 
 /// Retries while the group server is unreachable, for example after it exited while idle.
@@ -317,6 +379,46 @@ fn parse_switch_args(args: &[String]) -> Result<SwitchCommand, String> {
         [flag] if flag == "--session-name" => return Ok(SwitchCommand::SessionName),
         _ => {}
     }
+    // Hidden: cluster tabs pass the leader's pid, and maybe a ready file, before the agent CLI.
+    // A background `--yolo` cluster also passes `--cluster-yolo <D>` to its first agent.
+    let (mut group, mut ready_file, mut yolo_timeout, mut args) = (None, None, None, args);
+    while let Some(flag) = args.first().filter(|flag| {
+        matches!(
+            flag.as_str(),
+            "--cluster-group" | "--cluster-ready" | "--cluster-yolo"
+        )
+    }) {
+        let value = args.get(1).ok_or_else(|| {
+            let name = match flag.as_str() {
+                "--cluster-group" => "<PID>",
+                "--cluster-ready" => "<PATH>",
+                _ => "<DURATION>",
+            };
+            format!("missing {name} after {flag}")
+        })?;
+        let is_repeated = match flag.as_str() {
+            "--cluster-group" => {
+                let pid = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|pid| *pid > 0 && value.bytes().all(|byte| byte.is_ascii_digit()))
+                    .ok_or_else(|| format!("invalid --cluster-group: {value}"))?;
+                group.replace(pid).is_some()
+            }
+            "--cluster-ready" => ready_file.replace(PathBuf::from(value)).is_some(),
+            _ => yolo_timeout.replace(value).is_some(),
+        };
+        if is_repeated {
+            return Err(format!("{flag} given twice"));
+        }
+        args = &args[2..];
+    }
+    if ready_file.is_some() && group.is_none() {
+        return Err("--cluster-ready requires --cluster-group".into());
+    }
+    if yolo_timeout.is_some() && group.is_none() {
+        return Err("--cluster-yolo requires --cluster-group".into());
+    }
     let separator = args.iter().position(|arg| arg == "--");
     let (positionals, extra) = match separator {
         Some(index) => (&args[..index], &args[index + 1..]),
@@ -336,8 +438,18 @@ fn parse_switch_args(args: &[String]) -> Result<SwitchCommand, String> {
         return Err("pass agent arguments after `--`".into());
     }
     let mut argv = vec![program.clone()];
+    #[cfg(unix)]
+    if let Some(text) = yolo_timeout {
+        let yolo_timeout = cluster::parse_yolo_timeout(text)
+            .map_err(|_| format!("invalid --cluster-yolo: {text}"))?;
+        argv.extend(cluster::get_yolo_args(program, yolo_timeout));
+    }
     argv.extend_from_slice(extra);
-    Ok(SwitchCommand::Launch { argv, agent_name })
+    Ok(SwitchCommand::Launch {
+        argv,
+        agent_name,
+        member: group.map(|group| ClusterMember { group, ready_file }),
+    })
 }
 
 /// Session name for one launch directory: readable prefix plus a hash of the canonical path.

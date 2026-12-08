@@ -102,6 +102,7 @@ pub(crate) fn get_is_command(name: &str) -> bool {
     matches!(
         name,
         "switch"
+            | "cluster"
             | "install"
             | "uninstall"
             | "client"
@@ -1043,6 +1044,7 @@ mod tests {
             "completions",
             "install",
             "switch",
+            "cluster",
             "client",
         ] {
             assert!(super::get_is_command(name), "{name}");

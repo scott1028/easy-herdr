@@ -525,6 +525,10 @@ fn main() -> io::Result<()> {
         std::process::exit(code);
     }
     #[cfg(unix)]
+    if let Some(code) = switch::maybe_run_cluster(&raw_args) {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
     if let Some(code) = switch::maybe_run_shortcut(&raw_args) {
         std::process::exit(code);
     }
@@ -610,6 +614,8 @@ fn main() -> io::Result<()> {
         #[cfg(unix)]
         println!("Usage: easy-herdr switch <agent-cli> [agent-name] [-- agent-args...]");
         #[cfg(unix)]
+        println!("       easy-herdr cluster [OPTIONS] <agent-cli>... [prompt]");
+        #[cfg(unix)]
         println!("       easy-herdr <agent-cli> [agent-args...]");
         #[cfg(unix)]
         println!("       easy-herdr install [--dir DIR]");
@@ -647,6 +653,11 @@ fn main() -> io::Result<()> {
             (
                 "easy-herdr switch <agent-cli> [agent-name]",
                 "Run an agent as an invisible pane grouped by directory",
+            ),
+            #[cfg(unix)]
+            (
+                "easy-herdr cluster [OPTIONS] <agent-cli>... [prompt]",
+                "Run several agents in terminal tabs or windows",
             ),
             #[cfg(unix)]
             (

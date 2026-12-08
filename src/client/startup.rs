@@ -3,11 +3,12 @@ use super::*;
 pub(super) type PassthroughStartedCallback =
     Box<dyn FnOnce(&crate::protocol::passthrough::PassthroughStarted)>;
 
-/// Window title of a passthrough client: `<label> · <pane id>`, tagged with the server pid.
+/// Window title of a passthrough client: `<label> · <pane id>`, tagged with the server pid and its cluster.
 // The Windows passthrough stub never reads the title.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct PassthroughTitle {
     pub(crate) label: String,
+    pub(crate) cluster: Option<u32>,
 }
 
 /// Runs the thin client and enters the main event loop.
@@ -34,6 +35,7 @@ pub(crate) fn run_passthrough(
     _program_name: Option<String>,
     _title: Option<PassthroughTitle>,
     _on_started: Option<PassthroughStartedCallback>,
+    _stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> io::Result<i32> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
