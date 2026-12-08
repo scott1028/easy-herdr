@@ -19,6 +19,7 @@ mod creation;
 mod custom_commands;
 mod git_refresh;
 mod ids;
+pub(crate) mod passthrough;
 mod popup;
 mod runtime;
 mod session;
@@ -85,6 +86,14 @@ impl AppPolicy {
         persist_session: true,
         persist_plugin_registry: true,
         background_updates: true,
+    };
+
+    /// `herdr switch` group servers: no saved session, no update checks.
+    pub(crate) const EPHEMERAL: Self = Self {
+        restore_session: false,
+        persist_session: false,
+        persist_plugin_registry: false,
+        background_updates: false,
     };
 
     #[cfg(test)]

@@ -37,7 +37,9 @@ fn root_help_lists_easy_herdr_additions_at_section_start() {
     assert_section_starts_with(
         &help,
         &[
-            "Usage: easy-herdr install [--dir DIR]",
+            "Usage: easy-herdr switch <agent-cli> [agent-name] [-- agent-args...]",
+            "       easy-herdr <agent-cli> [agent-args...]",
+            "       easy-herdr install [--dir DIR]",
             "       easy-herdr uninstall [--dir DIR]",
             "       easy-herdr [options]",
         ],
@@ -46,12 +48,21 @@ fn root_help_lists_easy_herdr_additions_at_section_start() {
         &help,
         &[
             "Common commands:",
+            "  easy-herdr switch <agent-cli> [agent-name]",
+            "  easy-herdr <agent-cli> [agent-args...]",
             "  easy-herdr install [--dir DIR]",
             "  easy-herdr uninstall [--dir DIR]",
             "  herdr                            Launch or attach to the persistent session",
         ],
     );
-    assert_section_starts_with(&help, &["easy-herdr does not update itself", "Config: "]);
+    assert_section_starts_with(
+        &help,
+        &[
+            "Agent shortcuts accept PATH commands",
+            "easy-herdr does not update itself",
+            "Config: ",
+        ],
+    );
     assert!(!help.contains("herdr update"), "{help}");
 }
 
@@ -66,7 +77,13 @@ fn root_help_omits_unix_only_fork_commands_on_windows() {
     let help = String::from_utf8(output.stdout).unwrap();
 
     assert!(help.contains("\nUsage: easy-herdr [options]\n"), "{help}");
-    for unsupported in ["easy-herdr install", "easy-herdr uninstall"] {
+    for unsupported in [
+        "easy-herdr switch",
+        "easy-herdr <agent-cli>",
+        "easy-herdr install",
+        "easy-herdr uninstall",
+        "Agent shortcuts accept",
+    ] {
         assert!(!help.contains(unsupported), "{help}");
     }
 }

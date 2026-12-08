@@ -95,6 +95,21 @@ pub(crate) fn maybe_run_machine(args: &[String]) -> Option<std::io::Result<Comma
     target::maybe_run(args)
 }
 
+/// Herdr command names, which take precedence over agent shortcuts.
+#[cfg(unix)]
+pub(crate) fn get_is_command(name: &str) -> bool {
+    // Commands dispatched in main.rs, outside the CLI spec.
+    matches!(
+        name,
+        "switch"
+            | "install"
+            | "uninstall"
+            | "client"
+            | "remote-api-bridge"
+            | "remote-client-bridge"
+    ) || spec::command().find_subcommand(name).is_some()
+}
+
 pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
     let Some(command) = args.get(1).map(|arg| arg.as_str()) else {
         return Ok(CommandOutcome::NotCli);
@@ -781,6 +796,11 @@ pub(super) fn send_ok_request(method: Method) -> std::io::Result<i32> {
 pub(super) fn send_request(request: &Request) -> std::io::Result<serde_json::Value> {
     let client = target::api_client()?;
     ensure_server_protocol_compatible(&client, &request.id)?;
+    if !target::is_remote() {
+        if let Some(response) = crate::switch::cli_window::intercept(request, &client)? {
+            return Ok(response);
+        }
+    }
     client
         .request_value(request)
         .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))
@@ -1013,6 +1033,25 @@ fn _print_json<T: Serialize>(value: &T) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn herdr_commands_take_precedence_over_agent_shortcuts() {
+        for name in [
+            "agent",
+            "pane",
+            "server",
+            "completions",
+            "install",
+            "switch",
+            "client",
+        ] {
+            assert!(super::get_is_command(name), "{name}");
+        }
+        for name in ["codex", "agent-switch", "opencode"] {
+            assert!(!super::get_is_command(name), "{name}");
+        }
+    }
+
     #[test]
     fn parses_channel_set_argument() {
         assert_eq!(

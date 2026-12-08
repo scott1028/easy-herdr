@@ -199,6 +199,11 @@ fn uninstall_leaves_a_foreign_herdr_untouched() {
 }
 
 #[test]
+fn uninstall_takes_precedence_over_agent_shortcuts() {
+    assert!(crate::cli::get_is_command("uninstall"));
+}
+
+#[test]
 fn add_dir_hint_covers_unwritable_directories_only() {
     let dir = Path::new("/read-only/bin");
     for kind in [
