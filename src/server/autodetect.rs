@@ -202,12 +202,7 @@ fn validate_running_server_compatibility(saved_federation: bool) -> io::Result<(
 ///
 /// Returns the PID of the spawned server process.
 pub fn spawn_server_daemon() -> io::Result<u32> {
-    let exe = std::env::current_exe().map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("failed to determine herdr executable path: {err}"),
-        )
-    })?;
+    let exe = current_herdr_exe()?;
 
     info!(exe = %exe.display(), "spawning server daemon");
 
@@ -220,6 +215,45 @@ pub fn spawn_server_daemon() -> io::Result<u32> {
     info!(pid, "server daemon spawned");
 
     Ok(pid)
+}
+
+/// The binary to start other herdr processes from. Inside an AppImage, `current_exe`
+/// lies in a FUSE mount that ends with the launching process, so `$APPIMAGE` wins.
+// Its only caller, install, is Unix-only.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn get_spawn_exe() -> io::Result<PathBuf> {
+    Ok(pick_spawn_exe(
+        std::env::var_os("APPIMAGE"),
+        std::env::var_os("APPDIR"),
+        current_herdr_exe()?,
+    ))
+}
+
+/// `$APPIMAGE` only while this process runs from `$APPDIR`: panes inherit both
+/// variables, so another build started there must not spawn the AppImage.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn pick_spawn_exe(
+    appimage: Option<std::ffi::OsString>,
+    appdir: Option<std::ffi::OsString>,
+    current_exe: PathBuf,
+) -> PathBuf {
+    let is_inside_appdir = appdir
+        .and_then(|appdir| Path::new(&appdir).canonicalize().ok())
+        .zip(current_exe.canonicalize().ok())
+        .is_some_and(|(appdir, exe)| exe.starts_with(appdir));
+    appimage
+        .map(PathBuf::from)
+        .filter(|appimage| is_inside_appdir && appimage.is_file())
+        .unwrap_or(current_exe)
+}
+
+fn current_herdr_exe() -> io::Result<PathBuf> {
+    std::env::current_exe().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("failed to determine herdr executable path: {err}"),
+        )
+    })
 }
 
 fn build_server_daemon_command(exe: PathBuf) -> Command {
@@ -407,6 +441,10 @@ mod windows_tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "autodetect_tests.rs"]
+mod autodetect_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

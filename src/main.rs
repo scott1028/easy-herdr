@@ -2,6 +2,7 @@ use std::io;
 
 pub(crate) const HERDR_ENV_VAR: &str = "HERDR_ENV";
 pub(crate) const HERDR_ENV_VALUE: &str = "1";
+const SELF_UPDATE_NOTICE: &str = "easy-herdr does not update itself. Download new builds from https://github.com/scott1028/herdr/releases";
 const NESTED_HERDR_MESSAGES: [&str; 6] = [
     "inception detected. we need to go deeper... said no one ever.",
     "recursion is a pathway to many abilities some consider to be... unnatural.",
@@ -26,6 +27,7 @@ mod events;
 use ghostty_vt as ghostty;
 mod handoff_runtime;
 mod input;
+mod install;
 mod integration;
 mod ipc;
 mod kitty_graphics;
@@ -513,7 +515,7 @@ fn main() -> io::Result<()> {
         Ok(args) => args,
         Err(err) => {
             eprintln!("error: {err}");
-            eprintln!("run 'herdr --help' for usage");
+            eprintln!("run 'easy-herdr --help' for usage");
             std::process::exit(2);
         }
     };
@@ -528,7 +530,7 @@ fn main() -> io::Result<()> {
         Ok(args) => args,
         Err(err) => {
             eprintln!("error: {err}");
-            eprintln!("run 'herdr --help' for usage");
+            eprintln!("run 'easy-herdr --help' for usage");
             std::process::exit(2);
         }
     };
@@ -536,7 +538,7 @@ fn main() -> io::Result<()> {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("error: {err}");
-            eprintln!("run 'herdr --help' for usage");
+            eprintln!("run 'easy-herdr --help' for usage");
             std::process::exit(2);
         }
     };
@@ -551,8 +553,19 @@ fn main() -> io::Result<()> {
         })
     {
         eprintln!("error: --remote can only be used with the default launch command");
-        eprintln!("run 'herdr --help' for usage");
+        eprintln!("run 'easy-herdr --help' for usage");
         std::process::exit(2);
+    }
+
+    if let Some(command @ ("install" | "uninstall")) = args.get(1).map(String::as_str) {
+        std::process::exit(install::run(command, &args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("update") {
+        let options = update::parse_self_update_args(&args[2..]).unwrap_or_default();
+        if let Err(err) = update::self_update(options) {
+            eprintln!("{err}");
+        }
+        std::process::exit(1);
     }
 
     finish_cli(cli::maybe_run(&args))?;
@@ -577,43 +590,23 @@ fn main() -> io::Result<()> {
         return client::run_client();
     }
 
-    if args.get(1).map(|s| s.as_str()) == Some("update") {
-        let options = match update::parse_self_update_args(&args[2..]) {
-            Ok(options) => options,
-            Err(err) if err.starts_with("usage:") => {
-                eprintln!("{err}");
-                std::process::exit(0);
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                eprintln!("usage: herdr update [--handoff]");
-                std::process::exit(2);
-            }
-        };
-        match update::self_update(options) {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                if e.starts_with("self-update is disabled") {
-                    eprintln!("{e}");
-                } else {
-                    eprintln!("update failed: {e}");
-                }
-                std::process::exit(1);
-            }
-        }
-    }
-
     if args.iter().any(|a| a == "--help" || a == "-h") {
         platform::begin_cli_output();
-        println!("herdr — terminal workspace manager for AI coding agents");
+        println!("easy-herdr — terminal workspace manager for AI coding agents");
         println!();
-        println!("Usage: herdr [options]");
-        println!("       herdr --session <name> [options]");
-        println!("       herdr --machine <label-or-id> <command>");
-        println!("       herdr --remote <ssh-target> [--session <name>]");
+        #[cfg(unix)]
+        println!("Usage: easy-herdr install [--dir DIR]");
+        #[cfg(unix)]
+        println!("       easy-herdr uninstall [--dir DIR]");
+        #[cfg(unix)]
+        println!("       easy-herdr [options]");
+        #[cfg(not(unix))]
+        println!("Usage: easy-herdr [options]");
+        println!("       easy-herdr --session <name> [options]");
+        println!("       easy-herdr --machine <label-or-id> <command>");
+        println!("       easy-herdr --remote <ssh-target> [--session <name>]");
         println!("       herdr session attach <name>");
         println!("       herdr completion zsh");
-        println!("       herdr update [--handoff]");
         println!("       herdr channel set <stable|preview>");
         println!("       herdr machine <subcommand> ...");
         println!("       herdr server stop");
@@ -633,12 +626,21 @@ fn main() -> io::Result<()> {
         println!();
         println!("Common commands:");
         for (command, description) in [
+            #[cfg(unix)]
+            (
+                "easy-herdr install [--dir DIR]",
+                "Install the herdr command symlink",
+            ),
+            #[cfg(unix)]
+            (
+                "easy-herdr uninstall [--dir DIR]",
+                "Remove the herdr symlink and restore its backup",
+            ),
             ("herdr", "Launch or attach to the persistent session"),
             (
                 "herdr status [server|client]",
                 "Show local client and running server status",
             ),
-            ("herdr update", "Download and install the latest version"),
             ("herdr completion zsh", "Generate shell completions for zsh"),
             (
                 "herdr server stop",
@@ -646,7 +648,7 @@ fn main() -> io::Result<()> {
             ),
             (
                 "herdr channel set <stable|preview>",
-                "Choose the stable or preview update channel",
+                "Show the fork Releases download location",
             ),
             (
                 "herdr server reload-config",
@@ -658,7 +660,7 @@ fn main() -> io::Result<()> {
             ),
             (
                 "herdr channel <subcommand>",
-                "Manage the stable or preview update channel",
+                "Show configured channel; other forms print the Releases link",
             ),
             ("herdr machine <subcommand>", "Manage saved SSH machines"),
             (
@@ -713,6 +715,7 @@ fn main() -> io::Result<()> {
         println!("  --version, -V       Print version and exit");
         println!("  --help, -h          Show this help");
         println!();
+        println!("{SELF_UPDATE_NOTICE}");
         println!("Config: {}", config::config_path().display());
         println!("Logs:   {}", logging::help_log_paths_summary());
         println!("Env:    HERDR_CONFIG_PATH overrides config file path");
@@ -724,7 +727,7 @@ fn main() -> io::Result<()> {
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         platform::begin_cli_output();
-        println!("herdr {}", crate::build_info::version());
+        println!("easy-herdr {}", crate::build_info::version());
         return Ok(());
     }
 
@@ -757,7 +760,7 @@ fn main() -> io::Result<()> {
         let arg_name = arg.split_once('=').map(|(name, _)| name).unwrap_or(arg);
         if arg.starts_with('-') && !known_flags.contains(&arg_name) {
             eprintln!("unknown option: {arg}");
-            eprintln!("run 'herdr --help' for usage");
+            eprintln!("run 'easy-herdr --help' for usage");
             std::process::exit(2);
         }
         if !arg.starts_with('-')
@@ -766,6 +769,8 @@ fn main() -> io::Result<()> {
                 "client",
                 "remote-client-bridge",
                 "update",
+                "install",
+                "uninstall",
                 "status",
                 "config",
                 "channel",
@@ -779,7 +784,7 @@ fn main() -> io::Result<()> {
             .contains(&arg.as_str())
         {
             eprintln!("unknown command: {arg}");
-            eprintln!("run 'herdr --help' for usage");
+            eprintln!("run 'easy-herdr --help' for usage");
             std::process::exit(2);
         }
     }
