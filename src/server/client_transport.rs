@@ -141,6 +141,18 @@ pub(crate) struct ClientWriter {
 }
 
 impl ClientWriter {
+    /// Raw PTY output channel for a passthrough client.
+    pub(crate) fn passthrough_sink(&self) -> ClientPassthroughSink {
+        ClientPassthroughSink {
+            queue: self.control.queue.clone(),
+        }
+    }
+
+    /// Called by the writer thread with the payload bytes still queued after each write.
+    pub(crate) fn set_passthrough_drained(&self, drained: PassthroughDrained) {
+        self.control.queue.lock_state().passthrough_drained = Some(Arc::from(drained));
+    }
+
     /// Drops render-lane work that has not yet been claimed by the writer.
     pub(crate) fn discard_pending_render(&self) {
         self.render.queue.discard_pending_render();
@@ -162,7 +174,9 @@ impl ClientWriter {
         while let Some(item) = state.take_control() {
             match item {
                 ClientWriteItem::Control(data) => frames.extend(split_control_frames(data)),
-                ClientWriteItem::Render(_) => unreachable!(),
+                ClientWriteItem::Passthrough { .. } | ClientWriteItem::Render(_) => {
+                    unreachable!()
+                }
             }
         }
         frames.extend(state.ordered.drain(..));
@@ -202,6 +216,11 @@ impl ClientWriter {
                     ClientWriteItem::Control(data) => split_control_frames(data)
                         .into_iter()
                         .all(|frame| control.send(frame).is_ok()),
+                    ClientWriteItem::Passthrough { data, payload_len } => {
+                        let sent = control.send(data).is_ok();
+                        drain.complete_passthrough(payload_len);
+                        sent
+                    }
                     ClientWriteItem::Render(data) => render.send(data).is_ok(),
                 };
                 if let Some(retained) = retained {
@@ -305,16 +324,38 @@ struct ClientWriterQueue {
     disconnect_stream: Option<LocalStream>,
 }
 
-#[derive(Debug, Default)]
+pub(crate) type PassthroughDrained = Box<dyn Fn(usize) + Send + Sync>;
+
+#[derive(Default)]
 struct ClientWriterQueueState {
     control: VecDeque<Vec<u8>>,
     pending_state: Option<Vec<u8>>,
     controls_before_state: usize,
+    /// Framed passthrough messages with their raw payload length.
+    passthrough: VecDeque<(Vec<u8>, usize)>,
+    passthrough_queued: usize,
+    passthrough_drained: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     ordered: VecDeque<Vec<u8>>,
     render: Option<Vec<u8>>,
     retained_bytes: usize,
     senders: usize,
     writer_alive: bool,
+}
+
+impl std::fmt::Debug for ClientWriterQueueState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientWriterQueueState")
+            .field("control", &self.control.len())
+            .field("passthrough", &self.passthrough.len())
+            .field("passthrough_queued", &self.passthrough_queued)
+            .field("pending_state", &self.pending_state.is_some())
+            .field("controls_before_state", &self.controls_before_state)
+            .field("ordered", &self.ordered.len())
+            .field("retained_bytes", &self.retained_bytes)
+            .field("senders", &self.senders)
+            .field("writer_alive", &self.writer_alive)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientWriterQueueState {
@@ -333,7 +374,43 @@ impl ClientWriterQueueState {
 #[derive(Debug, PartialEq, Eq)]
 enum ClientWriteItem {
     Control(Vec<u8>),
+    Passthrough { data: Vec<u8>, payload_len: usize },
     Render(Vec<u8>),
+}
+
+/// Server side of one passthrough client's raw output stream.
+pub(crate) struct ClientPassthroughSink {
+    queue: Arc<ClientWriterQueue>,
+}
+
+impl ClientPassthroughSink {
+    fn push(&self, message: &ServerMessage, payload_len: usize) -> Option<usize> {
+        let mut framed = Vec::new();
+        if let Err(err) = protocol::write_message(&mut framed, message) {
+            warn!(err = %err, "failed to frame passthrough message");
+            return self.queue.passthrough_queued();
+        }
+        self.queue.send_passthrough(framed, payload_len)
+    }
+}
+
+impl crate::pty::passthrough::PassthroughSink for ClientPassthroughSink {
+    fn push_output(&self, bytes: &[u8]) -> Option<usize> {
+        self.push(&protocol::passthrough::output_message(bytes), bytes.len())
+    }
+
+    fn queued_bytes(&self) -> Option<usize> {
+        self.queue.passthrough_queued()
+    }
+
+    fn push_exit(&self, code: i32) {
+        match protocol::passthrough::exit_message(code) {
+            Ok(message) => {
+                self.push(&message, 0);
+            }
+            Err(err) => warn!(err = %err, "failed to encode passthrough exit"),
+        }
+    }
 }
 
 fn frame_retained_bytes(data: &Vec<u8>) -> usize {
@@ -345,7 +422,7 @@ impl ClientWriteItem {
     fn retained_control_bytes(&self) -> Option<usize> {
         match self {
             Self::Control(data) => Some(frame_retained_bytes(data)),
-            Self::Render(_) => None,
+            Self::Passthrough { .. } | Self::Render(_) => None,
         }
     }
 }
@@ -464,6 +541,34 @@ impl ClientWriterQueue {
         Ok(())
     }
 
+    fn send_passthrough(&self, data: Vec<u8>, payload_len: usize) -> Option<usize> {
+        let mut state = self.lock_state();
+        if !state.writer_alive {
+            return None;
+        }
+        state.passthrough_queued += payload_len;
+        state.passthrough.push_back((data, payload_len));
+        self.ready.notify_one();
+        Some(state.passthrough_queued)
+    }
+
+    fn passthrough_queued(&self) -> Option<usize> {
+        let state = self.lock_state();
+        state.writer_alive.then_some(state.passthrough_queued)
+    }
+
+    /// Runs on the writer thread after one passthrough message was written.
+    fn complete_passthrough(&self, payload_len: usize) {
+        let (queued, drained) = {
+            let mut state = self.lock_state();
+            state.passthrough_queued = state.passthrough_queued.saturating_sub(payload_len);
+            (state.passthrough_queued, state.passthrough_drained.clone())
+        };
+        if let Some(drained) = drained {
+            drained(queued);
+        }
+    }
+
     fn recv(&self) -> Option<ClientWriteItem> {
         let mut state = self.lock_state();
         loop {
@@ -472,6 +577,9 @@ impl ClientWriterQueue {
             }
             if let Some(item) = state.take_control() {
                 return Some(item);
+            }
+            if let Some((data, payload_len)) = state.passthrough.pop_front() {
+                return Some(ClientWriteItem::Passthrough { data, payload_len });
             }
             if let Some(data) = state.ordered.pop_front() {
                 self.ready.notify_one();
@@ -517,6 +625,9 @@ impl ClientWriterQueue {
         state.controls_before_state = 0;
         state.render = None;
         state.ordered.clear();
+        state.passthrough.clear();
+        state.passthrough_queued = 0;
+        state.passthrough_drained = None;
         state.retained_bytes = 0;
         self.ready.notify_all();
     }
@@ -590,6 +701,11 @@ pub(crate) enum ServerEvent {
         client_id: u64,
         terminal_id: String,
         takeover: bool,
+    },
+    /// A client requested a new passthrough agent pane bound to its connection.
+    ClientSpawnPassthrough {
+        client_id: u64,
+        spawn: protocol::passthrough::PassthroughSpawnRequest,
     },
     /// A client requested read-only observation of one terminal.
     ClientObserveTerminal { client_id: u64, target: String },
@@ -1099,6 +1215,11 @@ fn client_writer_loop(
         let retained = item.retained_control_bytes();
         let written = match item {
             ClientWriteItem::Control(data) => write_framed_bytes(&mut stream, &data),
+            ClientWriteItem::Passthrough { data, payload_len } => {
+                let written = write_framed_bytes(&mut stream, &data);
+                writer_queue.complete_passthrough(payload_len);
+                written
+            }
             ClientWriteItem::Render(data) => {
                 let _ =
                     server_event_tx.blocking_send(ServerEvent::ClientWriterDrained { client_id });
@@ -1481,6 +1602,19 @@ fn client_read_loop_with_endpoint_controls(
                         code,
                         message,
                     },
+                }
+            }
+            ClientMessage::EndpointControl { kind, data }
+                if kind == protocol::passthrough::SPAWN_KIND =>
+            {
+                match protocol::passthrough::decode_spawn(&data) {
+                    Ok(spawn) => ServerEvent::ClientSpawnPassthrough { client_id, spawn },
+                    Err(err) => {
+                        debug!(client_id, err = %err, "invalid passthrough spawn request, closing");
+                        let _ = server_event_tx
+                            .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                        break;
+                    }
                 }
             }
             ClientMessage::EndpointControl { kind, data }
@@ -2721,6 +2855,9 @@ mod tests {
             .expect("read thread join")
             .expect("read thread result");
     }
+
+    #[path = "passthrough.rs"]
+    mod passthrough_tests;
 
     #[test]
     fn client_read_loop_uses_authoritative_shell_resize_surface() {

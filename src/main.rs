@@ -55,6 +55,7 @@ mod selection;
 mod server;
 mod session;
 mod sound;
+mod switch;
 mod terminal;
 mod terminal_effects;
 mod terminal_modes;
@@ -519,6 +520,14 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
+    // Agent arguments must not reach Herdr's own option parsing.
+    if let Some(code) = switch::maybe_run(&raw_args) {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
+    if let Some(code) = switch::maybe_run_shortcut(&raw_args) {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     if let Some(result) = platform::maybe_activate_desktop_notification(&raw_args) {
         return result;
@@ -590,12 +599,20 @@ fn main() -> io::Result<()> {
         return client::run_client();
     }
 
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let own_args = &args[..args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len())];
+    if own_args.iter().any(|a| a == "--help" || a == "-h") {
         platform::begin_cli_output();
         println!("easy-herdr — terminal workspace manager for AI coding agents");
         println!();
         #[cfg(unix)]
-        println!("Usage: easy-herdr install [--dir DIR]");
+        println!("Usage: easy-herdr switch <agent-cli> [agent-name] [-- agent-args...]");
+        #[cfg(unix)]
+        println!("       easy-herdr <agent-cli> [agent-args...]");
+        #[cfg(unix)]
+        println!("       easy-herdr install [--dir DIR]");
         #[cfg(unix)]
         println!("       easy-herdr uninstall [--dir DIR]");
         #[cfg(unix)]
@@ -626,6 +643,16 @@ fn main() -> io::Result<()> {
         println!();
         println!("Common commands:");
         for (command, description) in [
+            #[cfg(unix)]
+            (
+                "easy-herdr switch <agent-cli> [agent-name]",
+                "Run an agent as an invisible pane grouped by directory",
+            ),
+            #[cfg(unix)]
+            (
+                "easy-herdr <agent-cli> [agent-args...]",
+                "Run an agent CLI in switch mode with all its arguments",
+            ),
             #[cfg(unix)]
             (
                 "easy-herdr install [--dir DIR]",
@@ -715,6 +742,8 @@ fn main() -> io::Result<()> {
         println!("  --version, -V       Print version and exit");
         println!("  --help, -h          Show this help");
         println!();
+        #[cfg(unix)]
+        println!("Agent shortcuts accept PATH commands and bash/zsh functions or aliases.");
         println!("{SELF_UPDATE_NOTICE}");
         println!("Config: {}", config::config_path().display());
         println!("Logs:   {}", logging::help_log_paths_summary());
@@ -725,19 +754,19 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    if own_args.iter().any(|a| a == "--version" || a == "-V") {
         platform::begin_cli_output();
         println!("easy-herdr {}", crate::build_info::version());
         return Ok(());
     }
 
-    if args.iter().any(|a| a == "--default-config") {
+    if own_args.iter().any(|a| a == "--default-config") {
         platform::begin_cli_output();
         print!("{DEFAULT_CONFIG}");
         return Ok(());
     }
 
-    if args.iter().any(|a| a == "--skill") {
+    if own_args.iter().any(|a| a == "--skill") {
         platform::begin_cli_output();
         print!("{SKILL}");
         return Ok(());
